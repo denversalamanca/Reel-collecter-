@@ -18,6 +18,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
+import android.widget.TextView
 import android.widget.Toast
 
 class ReelService : AccessibilityService() {
@@ -37,6 +38,13 @@ class ReelService : AccessibilityService() {
     private var misses = 0
     private var lastId: String? = null
     private var overlay: Button? = null
+    private var info: TextView? = null
+    private var adsSkipped = 0
+    private var adStreak = 0
+    private var funnyOnly = false
+    private var minLaugh = 3
+    private var funnySkipped = 0
+    private var noCmt = 0
 
     private val idRegex =
         Regex("instagram\\.com/(?:[A-Za-z0-9_.]+/)?(?:reels?|p)/([A-Za-z0-9_-]+)")
@@ -64,12 +72,18 @@ class ReelService : AccessibilityService() {
         return false
     }
 
-    fun startCollecting(intervalSec: Int, max: Int) {
+    fun startCollecting(intervalSec: Int, max: Int, funny: Boolean = false, laugh: Int = 3) {
+        funnyOnly = funny
+        minLaugh = laugh.coerceAtLeast(1)
+        funnySkipped = 0; noCmt = 0
         intervalMs = intervalSec.coerceAtLeast(1) * 1000L
         maxLinks = max.coerceAtLeast(1)
         added = 0; bad = 0; misses = 0; lastId = null
+        adsSkipped = 0; adStreak = 0
         running = true
         showOverlay()
+        showInfo()
+        setInfo()
         setOverlayText("STOP (6 sec me shuru)")
         h.removeCallbacksAndMessages(null)
         h.postDelayed({ step() }, 6000)
@@ -80,6 +94,7 @@ class ReelService : AccessibilityService() {
         running = false
         h.removeCallbacksAndMessages(null)
         hideOverlay()
+        hideInfo()
     }
 
     private fun fail(reason: String) {
@@ -123,11 +138,43 @@ class ReelService : AccessibilityService() {
             h.postDelayed({ step() }, 1200)
             return
         }
+        // Ad (Sponsored) reel ho to link copy kiye bina seedha skip
+        if (isAd()) {
+            adsSkipped++; adStreak++
+            setInfo()
+            if (adStreak > 6) { fail("Ads hi ads aa rahe hain"); return }
+            swipe()
+            h.postDelayed({ step() }, intervalMs + 600)
+            return
+        }
+        adStreak = 0
+        if (funnyOnly) {
+            funnyCheck { funny ->
+                if (!running) return@funnyCheck
+                if (funny) doShare() else {
+                    funnySkipped++
+                    setInfo()
+                    finishSkip()
+                }
+            }
+            return
+        }
+        doShare()
+    }
+
+    private fun finishSkip() {
+        if (!running) return
+        swipe()
+        h.postDelayed({ step() }, intervalMs + 600)
+    }
+
+    private fun doShare() {
+        if (!running) return
         val share = find { isShare(it) }
         if (share == null) {
             bad++
             if (bad >= 6) { fail("Share button nahi mila (Reels screen par ho?)"); return }
-            h.postDelayed({ step() }, 1200)
+            h.postDelayed({ doShare() }, 1200)
             return
         }
         if (!clickUp(share)) tapNode(share)
@@ -136,7 +183,7 @@ class ReelService : AccessibilityService() {
             { h.postDelayed({ tryCopy() }, 600) },
             {
                 bad++
-                if (bad >= 6) fail("Share list khul nahi rahi") else step()
+                if (bad >= 6) fail("Share list khul nahi rahi") else doShare()
             })
     }
 
@@ -171,6 +218,7 @@ class ReelService : AccessibilityService() {
                         lastId = id
                     }
                     setOverlayText("STOP  •  $added links")
+                    setInfo()
                     performGlobalAction(GLOBAL_ACTION_BACK)
                     h.postDelayed({ closeAndScroll() }, 300)
                 }
@@ -322,6 +370,144 @@ class ReelService : AccessibilityService() {
         if (t.isBlank()) return false
         return t.contains("copy link") || t.contains("link copy") ||
                 (t.contains("लिंक") && t.contains("कॉपी"))
+    }
+
+    // ---------- funny filter (comments me hasi wale emoji/words) ----------
+    private val laughRegex = Regex(
+        "(😂|🤣|😆|😹|💀|😭|😅)|(?i)\\b(lol|lmao|lmfao|rofl|(ha){2,}|(he){2,})\\b|(हा){2,}"
+    )
+
+    private fun isCommentBtn(n: AccessibilityNodeInfo): Boolean {
+        val d = (n.contentDescription ?: "").toString().lowercase()
+        if (d.isEmpty() || d.contains("add") || d.contains("जोड़")) return false
+        if (!(d.contains("comment") || d.contains("कमेंट") || d.contains("टिप्पणी"))) return false
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        return r.centerX() > resources.displayMetrics.widthPixels / 2
+    }
+
+    private fun isCommentBox(n: AccessibilityNodeInfo): Boolean {
+        val t = ((n.text ?: "").toString() + " " + (n.contentDescription ?: "").toString()).lowercase()
+        return t.contains("add a comment") || t.contains("कमेंट जोड़") || t.contains("टिप्पणी जोड़") ||
+                t.contains("add comment")
+    }
+
+    private fun laughCount(): Int {
+        var cnt = 0
+        var seen = 0
+        fun rec(x: AccessibilityNodeInfo?) {
+            if (x == null || seen > 500) return
+            seen++
+            val t = (x.text ?: "").toString()
+            val c = (x.contentDescription ?: "").toString()
+            if ((t.isNotEmpty() && laughRegex.containsMatchIn(t)) ||
+                (c.isNotEmpty() && laughRegex.containsMatchIn(c))) cnt++
+            for (i in 0 until x.childCount) rec(x.getChild(i))
+        }
+        rec(rootInActiveWindow)
+        return cnt
+    }
+
+    private fun funnyCheck(done: (Boolean) -> Unit) {
+        val btn = find { isCommentBtn(it) }
+        if (btn == null) {
+            noCmt++
+            if (noCmt > 8) { fail("Comment button nahi mila"); return }
+            done(false)
+            return
+        }
+        noCmt = 0
+        if (!clickUp(btn)) tapNode(btn)
+        waitFor(4000, { find { isCommentBox(it) } != null },
+            {
+                h.postDelayed({
+                    if (running) {
+                        val n = laughCount()
+                        closeComments { done(n >= minLaugh) }
+                    }
+                }, 1800)
+            },
+            { closeComments { done(false) } })
+    }
+
+    private fun closeComments(cb: () -> Unit) {
+        val t0 = System.currentTimeMillis()
+        var backs = 0
+        fun poll() {
+            if (!running) return
+            val open = find { isCommentBox(it) } != null
+            if (!open && backs > 0) { h.postDelayed({ cb() }, 600); return }
+            val el = System.currentTimeMillis() - t0
+            if (el > 8000) { fail("Comments band nahi hue"); return }
+            if (open && el >= backs * 2000L) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                backs++
+            }
+            h.postDelayed({ poll() }, 300)
+        }
+        if (find { isCommentBox(it) } == null) { cb(); return }
+        poll()
+    }
+
+    // ---------- ad detection ----------
+    private val adLabels = setOf(
+        "sponsored", "ad", "ads", "paid partnership",
+        "प्रायोजित", "विज्ञापन", "स्पॉन्सर्ड"
+    )
+    private val adButtons = setOf(
+        "learn more", "shop now", "install now", "install", "sign up",
+        "download", "get offer", "book now", "apply now", "order now",
+        "और जानें", "अभी खरीदें", "इंस्टॉल करें", "साइन अप करें"
+    )
+
+    private fun isAd(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        if (root.packageName?.toString() != IG) return false
+        return walk(root) { n ->
+            val t = (n.text ?: "").toString().trim().lowercase()
+            val d = (n.contentDescription ?: "").toString().trim().lowercase()
+            (t in adLabels || d in adLabels || t.contains("sponsored") || d.contains("sponsored")) ||
+                    (n.isClickable && (t in adButtons || d in adButtons))
+        } != null
+    }
+
+    // ---------- left side info (count + last link) ----------
+    private fun showInfo() {
+        if (info != null) return
+        val tv = TextView(this)
+        tv.setBackgroundColor(0xAA000000.toInt())
+        tv.setTextColor(0xFFFFFFFF.toInt())
+        tv.textSize = 12f
+        tv.setPadding(16, 8, 16, 8)
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.y = 220
+        try {
+            (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(tv, lp)
+            info = tv
+        } catch (e: Exception) { info = null }
+    }
+
+    private fun setInfo() {
+        val last = lastId?.let { "\nlast: $it" } ?: ""
+        val f = if (funnyOnly) "\nNot funny skip: $funnySkipped" else ""
+        info?.text = "Links: $added\nAds skip: $adsSkipped$f$last"
+    }
+
+    private fun hideInfo() {
+        val v = info ?: return
+        try {
+            (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(v)
+        } catch (e: Exception) { }
+        info = null
     }
 
     private fun dump(): String {

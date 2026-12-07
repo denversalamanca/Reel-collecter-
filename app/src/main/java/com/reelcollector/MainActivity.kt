@@ -13,6 +13,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -28,6 +29,8 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var intervalE: EditText
     private lateinit var maxE: EditText
+    private lateinit var funnyC: CheckBox
+    private lateinit var laughE: EditText
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -67,6 +70,15 @@ class MainActivity : Activity() {
         maxE.inputType = InputType.TYPE_CLASS_NUMBER
         maxE.setText("200"); l.addView(maxE)
 
+        funnyC = CheckBox(this)
+        funnyC.text = "Sirf funny reels (comments me haste emoji dekh ke)"
+        l.addView(funnyC)
+
+        label("Kam se kam kitne comments me hasi wale emoji/words hon (3 theek hai)")
+        laughE = EditText(this)
+        laughE.inputType = InputType.TYPE_CLASS_NUMBER
+        laughE.setText("3"); l.addView(laughE)
+
         btn("2) START (Instagram khulega)") { start() }
         btn("TXT me download karo") { saveTxt() }
         btn("Saare links copy karo") { copyAll() }
@@ -77,7 +89,7 @@ class MainActivity : Activity() {
 
         val tip = TextView(this)
         tip.text = "\nTip: Start dabane ke baad Instagram me Reels tab kholo. " +
-                "6 second baad khud chalega. Rokne ke liye screen ka STOP button " +
+                "6 second baad khud chalega. Ads (Sponsored) apne aap skip honge. Rokne ke liye screen ka STOP button " +
                 "ya Volume Down dabao."
         tip.textSize = 14f; l.addView(tip)
 
@@ -106,7 +118,8 @@ class MainActivity : Activity() {
         }
         val sec = intervalE.text.toString().toIntOrNull() ?: 3
         val max = maxE.text.toString().toIntOrNull() ?: 200
-        inst.startCollecting(sec, max)
+        val lc = laughE.text.toString().toIntOrNull() ?: 3
+        inst.startCollecting(sec, max, funnyC.isChecked, lc)
         val i = packageManager.getLaunchIntentForPackage(ReelService.IG)
         if (i == null) toast("Instagram app nahi mila")
         else startActivity(i)
