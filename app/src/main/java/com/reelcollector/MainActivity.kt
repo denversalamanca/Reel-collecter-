@@ -82,6 +82,8 @@ class MainActivity : Activity() {
             startActivityForResult(i, 77)
         }
 
+        btn("Gemini test karo (key + internet check)") { testGemini() }
+
         label("Gemini model (default theek hai)")
         modelE = EditText(this)
         modelE.setText(Store.model(this)); l.addView(modelE)
@@ -119,6 +121,46 @@ class MainActivity : Activity() {
                 toast("File padh nahi paya: ${e.message}")
             }
         }
+    }
+
+    private fun testGemini() {
+        val key = Store.key(this)
+        if (key.isBlank()) { toast("Pehle API key ki TXT file chuno"); return }
+        Store.setCfg(this, modelE.text.toString(), whatE.text.toString())
+        val model = Store.model(this)
+        toast("Test ho raha hai...")
+        Thread {
+            var msg: String
+            try {
+                val body = org.json.JSONObject().put("contents", org.json.JSONArray().put(
+                    org.json.JSONObject().put("parts", org.json.JSONArray().put(
+                        org.json.JSONObject().put("text", "Reply with exactly one word: OK")))))
+                val c = java.net.URL(
+                    "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+                ).openConnection() as java.net.HttpURLConnection
+                c.requestMethod = "POST"
+                c.connectTimeout = 15000; c.readTimeout = 30000; c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json")
+                c.setRequestProperty("x-goog-api-key", key)
+                c.outputStream.use { it.write(body.toString().toByteArray()) }
+                val code = c.responseCode
+                msg = if (code == 200) "✅ Sab theek hai! Model: $model"
+                else {
+                    val eb = try { c.errorStream?.bufferedReader()?.readText() ?: "" } catch (e: Exception) { "" }
+                    val em = try {
+                        org.json.JSONObject(eb).optJSONObject("error")?.optString("message") ?: eb
+                    } catch (e: Exception) { eb }
+                    "❌ HTTP $code\n" + em.take(300)
+                }
+                c.disconnect()
+            } catch (e: Exception) {
+                msg = "❌ Internet/network error: " + e.message
+            }
+            runOnUiThread {
+                android.app.AlertDialog.Builder(this).setTitle("Gemini test").setMessage(msg)
+                    .setPositiveButton("OK", null).show()
+            }
+        }.start()
     }
 
     override fun onResume() { super.onResume(); refresh() }

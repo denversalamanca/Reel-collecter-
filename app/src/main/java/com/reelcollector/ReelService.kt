@@ -53,6 +53,7 @@ class ReelService : AccessibilityService() {
     private var adStreak = 0
     private var funnyOnly = false
     private var shotFail = 0
+    private var status = ""
     private var apiErr = 0
     private var funnySkipped = 0
 
@@ -88,7 +89,7 @@ class ReelService : AccessibilityService() {
         intervalMs = intervalSec.coerceAtLeast(1) * 1000L
         maxLinks = max.coerceAtLeast(1)
         added = 0; bad = 0; misses = 0; lastId = null
-        adsSkipped = 0; adStreak = 0
+        adsSkipped = 0; adStreak = 0; status = ""
         running = true
         showOverlay()
         showInfo()
@@ -461,7 +462,13 @@ class ReelService : AccessibilityService() {
                     // blocked / khali jawab = funny nahi maano
                     yes = out.trim().uppercase().startsWith("YES")
                 } else {
-                    err = "HTTP $code"
+                    val eb = try {
+                        c.errorStream?.bufferedReader()?.readText() ?: ""
+                    } catch (e: Exception) { "" }
+                    val em = try {
+                        JSONObject(eb).optJSONObject("error")?.optString("message") ?: ""
+                    } catch (e: Exception) { "" }
+                    err = "HTTP $code " + em.take(110)
                 }
                 c.disconnect()
             } catch (e: Exception) {
@@ -474,26 +481,37 @@ class ReelService : AccessibilityService() {
     private fun geminiCheck(done: (Boolean) -> Unit) {
         if (Store.key(this).isBlank()) { stopCollecting("API key nahi mili"); return }
         setOverlayText("STOP  •  $added links  •  check...")
+        status = "Screenshot le raha..."; setInfo()
         grabFrames(3, 900, mutableListOf()) { frames ->
             if (!running) return@grabFrames
             if (frames.isEmpty()) {
                 shotFail++
+                status = "Screenshot fail ($shotFail)"; setInfo()
                 if (shotFail >= 3) {
                     stopCollecting("Screenshot nahi ban raha (Android 11+ chahiye; Accessibility service OFF-ON karo)")
                 } else h.postDelayed({ step() }, 1500)
                 return@grabFrames
             }
             shotFail = 0
+            status = "Gemini se puch raha..."; setInfo()
             askGemini(frames) { yes, err ->
                 if (!running) return@askGemini
                 setOverlayText("STOP  •  $added links")
-                if (yes != null) { apiErr = 0; done(yes); return@askGemini }
+                if (yes != null) {
+                    apiErr = 0
+                    status = if (yes) "Gemini: YES" else "Gemini: NO"
+                    setInfo()
+                    done(yes); return@askGemini
+                }
                 apiErr++
+                val e = err ?: ""
+                status = "Error: ${e.take(70)}"; setInfo()
                 when {
-                    err == "HTTP 400" || err == "HTTP 403" || err == "HTTP 401" ->
-                        stopCollecting("API key/model galat ya allowed nahi ($err)")
-                    apiErr >= 5 -> stopCollecting("Gemini se jawab nahi aa raha ($err)")
-                    err == "HTTP 429" -> h.postDelayed({ step() }, 20000)
+                    e.startsWith("HTTP 400") || e.startsWith("HTTP 403") ||
+                            e.startsWith("HTTP 401") || e.startsWith("HTTP 404") ->
+                        stopCollecting("Gemini error: $e")
+                    apiErr >= 5 -> stopCollecting("Gemini se jawab nahi aa raha ($e)")
+                    e.startsWith("HTTP 429") -> h.postDelayed({ step() }, 20000)
                     else -> h.postDelayed({ step() }, 4000)
                 }
             }
@@ -550,7 +568,8 @@ class ReelService : AccessibilityService() {
     private fun setInfo() {
         val last = lastId?.let { "\nlast: $it" } ?: ""
         val f = if (funnyOnly) "\nNot funny skip: $funnySkipped" else ""
-        info?.text = "Links: $added\nAds skip: $adsSkipped$f$last"
+        val st = if (status.isNotEmpty()) "\n$status" else ""
+        info?.text = "Links: $added\nAds skip: $adsSkipped$f$last$st"
     }
 
     private fun hideInfo() {
