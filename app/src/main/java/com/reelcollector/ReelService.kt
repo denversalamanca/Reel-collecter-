@@ -6,6 +6,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Build
+import android.util.Base64
+import android.view.Display
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executor
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -42,9 +52,9 @@ class ReelService : AccessibilityService() {
     private var adsSkipped = 0
     private var adStreak = 0
     private var funnyOnly = false
-    private var minLaugh = 3
+    private var shotFail = 0
+    private var apiErr = 0
     private var funnySkipped = 0
-    private var noCmt = 0
 
     private val idRegex =
         Regex("instagram\\.com/(?:[A-Za-z0-9_.]+/)?(?:reels?|p)/([A-Za-z0-9_-]+)")
@@ -72,10 +82,9 @@ class ReelService : AccessibilityService() {
         return false
     }
 
-    fun startCollecting(intervalSec: Int, max: Int, funny: Boolean = false, laugh: Int = 3) {
+    fun startCollecting(intervalSec: Int, max: Int, funny: Boolean = false) {
         funnyOnly = funny
-        minLaugh = laugh.coerceAtLeast(1)
-        funnySkipped = 0; noCmt = 0
+        funnySkipped = 0; shotFail = 0; apiErr = 0
         intervalMs = intervalSec.coerceAtLeast(1) * 1000L
         maxLinks = max.coerceAtLeast(1)
         added = 0; bad = 0; misses = 0; lastId = null
@@ -149,8 +158,8 @@ class ReelService : AccessibilityService() {
         }
         adStreak = 0
         if (funnyOnly) {
-            funnyCheck { funny ->
-                if (!running) return@funnyCheck
+            geminiCheck { funny ->
+                if (!running) return@geminiCheck
                 if (funny) doShare() else {
                     funnySkipped++
                     setInfo()
@@ -372,81 +381,123 @@ class ReelService : AccessibilityService() {
                 (t.contains("लिंक") && t.contains("कॉपी"))
     }
 
-    // ---------- funny filter (comments me hasi wale emoji/words) ----------
-    private val laughRegex = Regex(
-        "(😂|🤣|😆|😹|💀|😭|😅)|(?i)\\b(lol|lmao|lmfao|rofl|(ha){2,}|(he){2,})\\b|(हा){2,}"
-    )
-
-    private fun isCommentBtn(n: AccessibilityNodeInfo): Boolean {
-        val d = (n.contentDescription ?: "").toString().lowercase()
-        if (d.isEmpty() || d.contains("add") || d.contains("जोड़")) return false
-        if (!(d.contains("comment") || d.contains("कमेंट") || d.contains("टिप्पणी"))) return false
-        val r = Rect()
-        n.getBoundsInScreen(r)
-        return r.centerX() > resources.displayMetrics.widthPixels / 2
-    }
-
-    private fun isCommentBox(n: AccessibilityNodeInfo): Boolean {
-        val t = ((n.text ?: "").toString() + " " + (n.contentDescription ?: "").toString()).lowercase()
-        return t.contains("add a comment") || t.contains("कमेंट जोड़") || t.contains("टिप्पणी जोड़") ||
-                t.contains("add comment")
-    }
-
-    private fun laughCount(): Int {
-        var cnt = 0
-        var seen = 0
-        fun rec(x: AccessibilityNodeInfo?) {
-            if (x == null || seen > 500) return
-            seen++
-            val t = (x.text ?: "").toString()
-            val c = (x.contentDescription ?: "").toString()
-            if ((t.isNotEmpty() && laughRegex.containsMatchIn(t)) ||
-                (c.isNotEmpty() && laughRegex.containsMatchIn(c))) cnt++
-            for (i in 0 until x.childCount) rec(x.getChild(i))
-        }
-        rec(rootInActiveWindow)
-        return cnt
-    }
-
-    private fun funnyCheck(done: (Boolean) -> Unit) {
-        val btn = find { isCommentBtn(it) }
-        if (btn == null) {
-            noCmt++
-            if (noCmt > 8) { fail("Comment button nahi mila"); return }
-            done(false)
-            return
-        }
-        noCmt = 0
-        if (!clickUp(btn)) tapNode(btn)
-        waitFor(4000, { find { isCommentBox(it) } != null },
-            {
-                h.postDelayed({
-                    if (running) {
-                        val n = laughCount()
-                        closeComments { done(n >= minLaugh) }
+    // ---------- funny filter (Gemini screenshot check) ----------
+    @android.annotation.TargetApi(30)
+    private fun grabFrame(cb: (String?) -> Unit) {
+        if (Build.VERSION.SDK_INT < 30) { cb(null); return }
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, Executor { r -> h.post(r) },
+                object : AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
+                        var b64: String? = null
+                        try {
+                            val hb = r.hardwareBuffer
+                            val hw = Bitmap.wrapHardwareBuffer(hb, r.colorSpace)
+                            val sw = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                            hb.close()
+                            if (sw != null) {
+                                val w = 480
+                                val hh = sw.height * w / sw.width
+                                val sm = Bitmap.createScaledBitmap(sw, w, hh, true)
+                                val bo = ByteArrayOutputStream()
+                                sm.compress(Bitmap.CompressFormat.JPEG, 70, bo)
+                                b64 = Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)
+                            }
+                        } catch (e: Exception) { }
+                        cb(b64)
                     }
-                }, 1800)
-            },
-            { closeComments { done(false) } })
+
+                    override fun onFailure(errorCode: Int) { cb(null) }
+                })
+        } catch (e: Exception) { cb(null) }
     }
 
-    private fun closeComments(cb: () -> Unit) {
-        val t0 = System.currentTimeMillis()
-        var backs = 0
-        fun poll() {
-            if (!running) return
-            val open = find { isCommentBox(it) } != null
-            if (!open && backs > 0) { h.postDelayed({ cb() }, 600); return }
-            val el = System.currentTimeMillis() - t0
-            if (el > 8000) { fail("Comments band nahi hue"); return }
-            if (open && el >= backs * 2000L) {
-                performGlobalAction(GLOBAL_ACTION_BACK)
-                backs++
-            }
-            h.postDelayed({ poll() }, 300)
+    // reel ke alag-alag palon ke n screenshots
+    private fun grabFrames(n: Int, gapMs: Long, acc: MutableList<String>, done: (List<String>) -> Unit) {
+        if (!running) return
+        grabFrame { f ->
+            if (f != null) acc.add(f)
+            if (acc.size >= n || !running) done(acc)
+            else h.postDelayed({ grabFrames(n, gapMs, acc, done) }, gapMs)
         }
-        if (find { isCommentBox(it) } == null) { cb(); return }
-        poll()
+    }
+
+    // returns (yes?, error) -- network alag thread par
+    private fun askGemini(frames: List<String>, done: (Boolean?, String?) -> Unit) {
+        val key = Store.key(this)
+        val model = Store.model(this)
+        val what = Store.what(this)
+        Thread {
+            var yes: Boolean? = null
+            var err: String? = null
+            try {
+                val parts = JSONArray()
+                parts.put(JSONObject().put("text",
+                    "These are ${frames.size} screenshots taken a moment apart from one Instagram Reel. " +
+                    "Ignore any overlay text like 'Links', 'Ads skip', 'STOP'. " +
+                    "Is this reel $what? Answer with exactly one word: YES or NO."))
+                for (f in frames) {
+                    parts.put(JSONObject().put("inline_data",
+                        JSONObject().put("mime_type", "image/jpeg").put("data", f)))
+                }
+                val body = JSONObject()
+                    .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                    .put("generationConfig", JSONObject().put("temperature", 0))
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                val c = url.openConnection() as HttpURLConnection
+                c.requestMethod = "POST"
+                c.connectTimeout = 15000
+                c.readTimeout = 30000
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json")
+                c.setRequestProperty("x-goog-api-key", key)
+                c.outputStream.use { it.write(body.toString().toByteArray()) }
+                val code = c.responseCode
+                if (code == 200) {
+                    val txt = c.inputStream.bufferedReader().readText()
+                    val cand = JSONObject(txt).optJSONArray("candidates")
+                    val out = cand?.optJSONObject(0)?.optJSONObject("content")
+                        ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text") ?: ""
+                    // blocked / khali jawab = funny nahi maano
+                    yes = out.trim().uppercase().startsWith("YES")
+                } else {
+                    err = "HTTP $code"
+                }
+                c.disconnect()
+            } catch (e: Exception) {
+                err = e.message ?: "network error"
+            }
+            h.post { done(yes, err) }
+        }.start()
+    }
+
+    private fun geminiCheck(done: (Boolean) -> Unit) {
+        if (Store.key(this).isBlank()) { stopCollecting("API key nahi mili"); return }
+        setOverlayText("STOP  •  $added links  •  check...")
+        grabFrames(3, 900, mutableListOf()) { frames ->
+            if (!running) return@grabFrames
+            if (frames.isEmpty()) {
+                shotFail++
+                if (shotFail >= 3) {
+                    stopCollecting("Screenshot nahi ban raha (Android 11+ chahiye; Accessibility service OFF-ON karo)")
+                } else h.postDelayed({ step() }, 1500)
+                return@grabFrames
+            }
+            shotFail = 0
+            askGemini(frames) { yes, err ->
+                if (!running) return@askGemini
+                setOverlayText("STOP  •  $added links")
+                if (yes != null) { apiErr = 0; done(yes); return@askGemini }
+                apiErr++
+                when {
+                    err == "HTTP 400" || err == "HTTP 403" || err == "HTTP 401" ->
+                        stopCollecting("API key/model galat ya allowed nahi ($err)")
+                    apiErr >= 5 -> stopCollecting("Gemini se jawab nahi aa raha ($err)")
+                    err == "HTTP 429" -> h.postDelayed({ step() }, 20000)
+                    else -> h.postDelayed({ step() }, 4000)
+                }
+            }
+        }
     }
 
     // ---------- ad detection ----------

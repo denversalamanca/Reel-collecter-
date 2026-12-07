@@ -30,7 +30,8 @@ class MainActivity : Activity() {
     private lateinit var intervalE: EditText
     private lateinit var maxE: EditText
     private lateinit var funnyC: CheckBox
-    private lateinit var laughE: EditText
+    private lateinit var modelE: EditText
+    private lateinit var whatE: EditText
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -71,13 +72,23 @@ class MainActivity : Activity() {
         maxE.setText("200"); l.addView(maxE)
 
         funnyC = CheckBox(this)
-        funnyC.text = "Sirf funny reels (comments me haste emoji dekh ke)"
+        funnyC.text = "Sirf funny reels (Gemini se check karwao)"
         l.addView(funnyC)
 
-        label("Kam se kam kitne comments me hasi wale emoji/words hon (3 theek hai)")
-        laughE = EditText(this)
-        laughE.inputType = InputType.TYPE_CLASS_NUMBER
-        laughE.setText("3"); l.addView(laughE)
+        btn("Gemini API key ki TXT file chuno") {
+            val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            i.addCategory(Intent.CATEGORY_OPENABLE)
+            i.type = "text/plain"
+            startActivityForResult(i, 77)
+        }
+
+        label("Gemini model (default theek hai)")
+        modelE = EditText(this)
+        modelE.setText(Store.model(this)); l.addView(modelE)
+
+        label("Kaisi reel chahiye (English me)")
+        whatE = EditText(this)
+        whatE.setText(Store.what(this)); l.addView(whatE)
 
         btn("2) START (Instagram khulega)") { start() }
         btn("TXT me download karo") { saveTxt() }
@@ -96,6 +107,20 @@ class MainActivity : Activity() {
         setContentView(sv)
     }
 
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        super.onActivityResult(req, res, data)
+        if (req == 77 && res == RESULT_OK && data?.data != null) {
+            try {
+                val k = contentResolver.openInputStream(data.data!!)!!
+                    .bufferedReader().use { it.readText() }.trim()
+                if (k.isBlank()) toast("File khali hai")
+                else { Store.setKey(this, k); toast("API key save ho gayi ✅") }
+            } catch (e: Exception) {
+                toast("File padh nahi paya: ${e.message}")
+            }
+        }
+    }
+
     override fun onResume() { super.onResume(); refresh() }
 
     private fun serviceOn(): Boolean {
@@ -105,7 +130,8 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         status.text = "Service: " + (if (serviceOn()) "ON ✅" else "OFF ❌ (pehle step 1)") +
-                "\nSave hue links: " + Store.all(this).size
+                "\nSave hue links: " + Store.all(this).size +
+                "\nGemini key: " + (if (Store.key(this).isBlank()) "nahi hai" else "save hai ✅")
     }
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
@@ -118,8 +144,12 @@ class MainActivity : Activity() {
         }
         val sec = intervalE.text.toString().toIntOrNull() ?: 3
         val max = maxE.text.toString().toIntOrNull() ?: 200
-        val lc = laughE.text.toString().toIntOrNull() ?: 3
-        inst.startCollecting(sec, max, funnyC.isChecked, lc)
+        if (funnyC.isChecked && Store.key(this).isBlank()) {
+            toast("Pehle API key ki TXT file chuno")
+            return
+        }
+        Store.setCfg(this, modelE.text.toString(), whatE.text.toString())
+        inst.startCollecting(sec, max, funnyC.isChecked)
         val i = packageManager.getLaunchIntentForPackage(ReelService.IG)
         if (i == null) toast("Instagram app nahi mila")
         else startActivity(i)
