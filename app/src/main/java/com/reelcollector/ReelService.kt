@@ -54,6 +54,7 @@ class ReelService : AccessibilityService() {
     private var funnyOnly = false
     private var shotFail = 0
     private var status = ""
+    private var shotErr = ""
     private var apiErr = 0
     private var funnySkipped = 0
 
@@ -384,8 +385,11 @@ class ReelService : AccessibilityService() {
 
     // ---------- funny filter (Gemini screenshot check) ----------
     @android.annotation.TargetApi(30)
-    private fun grabFrame(cb: (String?) -> Unit) {
-        if (Build.VERSION.SDK_INT < 30) { cb(null); return }
+    private fun grabFrame(cb0: (String?) -> Unit) {
+        var fin = false
+        val cb: (String?) -> Unit = { v -> if (!fin) { fin = true; cb0(v) } }
+        h.postDelayed({ if (!fin) { shotErr = "timeout (5s)"; cb(null) } }, 5000)
+        if (Build.VERSION.SDK_INT < 30) { shotErr = "Android 11+ chahiye"; cb(null); return }
         try {
             takeScreenshot(Display.DEFAULT_DISPLAY, Executor { r -> h.post(r) },
                 object : AccessibilityService.TakeScreenshotCallback {
@@ -404,75 +408,88 @@ class ReelService : AccessibilityService() {
                                 sm.compress(Bitmap.CompressFormat.JPEG, 70, bo)
                                 b64 = Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)
                             }
-                        } catch (e: Exception) { }
+                        } catch (e: Exception) { shotErr = "bitmap: " + (e.message ?: "") }
+                        if (b64 == null && shotErr.isEmpty()) shotErr = "khali image"
                         cb(b64)
                     }
 
-                    override fun onFailure(errorCode: Int) { cb(null) }
+                    override fun onFailure(errorCode: Int) { shotErr = "code $errorCode"; cb(null) }
                 })
-        } catch (e: Exception) { cb(null) }
+        } catch (e: Exception) { shotErr = e.javaClass.simpleName + ": " + (e.message ?: ""); cb(null) }
     }
 
     // reel ke alag-alag palon ke n screenshots
-    private fun grabFrames(n: Int, gapMs: Long, acc: MutableList<String>, done: (List<String>) -> Unit) {
+    private fun grabFrames(n: Int, gapMs: Long, acc: MutableList<String>, fails: Int = 0, done: (List<String>) -> Unit) {
         if (!running) return
         grabFrame { f ->
-            if (f != null) acc.add(f)
-            if (acc.size >= n || !running) done(acc)
-            else h.postDelayed({ grabFrames(n, gapMs, acc, done) }, gapMs)
+            if (!running) return@grabFrame
+            val nf = if (f != null) { acc.add(f); 0 } else fails + 1
+            if (acc.size >= n || nf >= 2) done(acc)
+            else h.postDelayed({ grabFrames(n, gapMs, acc, nf, done) }, gapMs)
         }
     }
 
     // returns (yes?, error) -- network alag thread par
     private fun askGemini(frames: List<String>, done: (Boolean?, String?) -> Unit) {
         val key = Store.key(this)
-        val model = Store.model(this)
         val what = Store.what(this)
+        // pehla model aapka chuna hua, baaki backup (busy hone par khud badal jayega)
+        val models = listOf(Store.model(this), "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite")
+            .filter { it.isNotBlank() }.distinct()
         Thread {
             var yes: Boolean? = null
             var err: String? = null
-            try {
-                val parts = JSONArray()
-                parts.put(JSONObject().put("text",
-                    "These are ${frames.size} screenshots taken a moment apart from one Instagram Reel. " +
-                    "Ignore any overlay text like 'Links', 'Ads skip', 'STOP'. " +
-                    "Is this reel $what? Answer with exactly one word: YES or NO."))
-                for (f in frames) {
-                    parts.put(JSONObject().put("inline_data",
-                        JSONObject().put("mime_type", "image/jpeg").put("data", f)))
+            val parts = JSONArray()
+            parts.put(JSONObject().put("text",
+                "These are ${frames.size} screenshots taken a moment apart from one Instagram Reel. " +
+                "Ignore any overlay text like 'Links', 'Ads skip', 'STOP'. " +
+                "Is this reel $what? Answer with exactly one word: YES or NO."))
+            for (f in frames) {
+                parts.put(JSONObject().put("inline_data",
+                    JSONObject().put("mime_type", "image/jpeg").put("data", f)))
+            }
+            val body = JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                .put("generationConfig", JSONObject().put("temperature", 0))
+            for ((i, model) in models.withIndex()) {
+                var retry = false
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                    val c = url.openConnection() as HttpURLConnection
+                    c.requestMethod = "POST"
+                    c.connectTimeout = 15000
+                    c.readTimeout = 30000
+                    c.doOutput = true
+                    c.setRequestProperty("Content-Type", "application/json")
+                    c.setRequestProperty("x-goog-api-key", key)
+                    c.outputStream.use { it.write(body.toString().toByteArray()) }
+                    val code = c.responseCode
+                    if (code == 200) {
+                        val txt = c.inputStream.bufferedReader().readText()
+                        val cand = JSONObject(txt).optJSONArray("candidates")
+                        val out = cand?.optJSONObject(0)?.optJSONObject("content")
+                            ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text") ?: ""
+                        // blocked / khali jawab = funny nahi maano
+                        yes = out.trim().uppercase().startsWith("YES")
+                        err = null
+                    } else {
+                        val eb = try {
+                            c.errorStream?.bufferedReader()?.readText() ?: ""
+                        } catch (e: Exception) { "" }
+                        val em = try {
+                            JSONObject(eb).optJSONObject("error")?.optString("message") ?: ""
+                        } catch (e: Exception) { "" }
+                        err = "HTTP $code " + em.take(110)
+                        // busy / limit / model nahi mila -> agla model try karo
+                        retry = code == 503 || code == 500 || code == 429 || code == 404
+                    }
+                    c.disconnect()
+                } catch (e: Exception) {
+                    err = e.message ?: "network error"
+                    retry = true
                 }
-                val body = JSONObject()
-                    .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
-                    .put("generationConfig", JSONObject().put("temperature", 0))
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-                val c = url.openConnection() as HttpURLConnection
-                c.requestMethod = "POST"
-                c.connectTimeout = 15000
-                c.readTimeout = 30000
-                c.doOutput = true
-                c.setRequestProperty("Content-Type", "application/json")
-                c.setRequestProperty("x-goog-api-key", key)
-                c.outputStream.use { it.write(body.toString().toByteArray()) }
-                val code = c.responseCode
-                if (code == 200) {
-                    val txt = c.inputStream.bufferedReader().readText()
-                    val cand = JSONObject(txt).optJSONArray("candidates")
-                    val out = cand?.optJSONObject(0)?.optJSONObject("content")
-                        ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text") ?: ""
-                    // blocked / khali jawab = funny nahi maano
-                    yes = out.trim().uppercase().startsWith("YES")
-                } else {
-                    val eb = try {
-                        c.errorStream?.bufferedReader()?.readText() ?: ""
-                    } catch (e: Exception) { "" }
-                    val em = try {
-                        JSONObject(eb).optJSONObject("error")?.optString("message") ?: ""
-                    } catch (e: Exception) { "" }
-                    err = "HTTP $code " + em.take(110)
-                }
-                c.disconnect()
-            } catch (e: Exception) {
-                err = e.message ?: "network error"
+                if (yes != null || !retry || i == models.size - 1) break
+                try { Thread.sleep(1000) } catch (e: Exception) { }
             }
             h.post { done(yes, err) }
         }.start()
@@ -482,13 +499,14 @@ class ReelService : AccessibilityService() {
         if (Store.key(this).isBlank()) { stopCollecting("API key nahi mili"); return }
         setOverlayText("STOP  •  $added links  •  check...")
         status = "Screenshot le raha..."; setInfo()
+        shotErr = ""
         grabFrames(3, 900, mutableListOf()) { frames ->
             if (!running) return@grabFrames
             if (frames.isEmpty()) {
                 shotFail++
-                status = "Screenshot fail ($shotFail)"; setInfo()
+                status = "Screenshot fail: $shotErr"; setInfo()
                 if (shotFail >= 3) {
-                    stopCollecting("Screenshot nahi ban raha (Android 11+ chahiye; Accessibility service OFF-ON karo)")
+                    stopCollecting("Screenshot nahi ban raha: $shotErr. Accessibility me ऐप ko OFF karke dobara ON karo")
                 } else h.postDelayed({ step() }, 1500)
                 return@grabFrames
             }
@@ -510,8 +528,9 @@ class ReelService : AccessibilityService() {
                     e.startsWith("HTTP 400") || e.startsWith("HTTP 403") ||
                             e.startsWith("HTTP 401") || e.startsWith("HTTP 404") ->
                         stopCollecting("Gemini error: $e")
-                    apiErr >= 5 -> stopCollecting("Gemini se jawab nahi aa raha ($e)")
-                    e.startsWith("HTTP 429") -> h.postDelayed({ step() }, 20000)
+                    apiErr >= 8 -> stopCollecting("Gemini se jawab nahi aa raha ($e)")
+                    e.startsWith("HTTP 429") || e.startsWith("HTTP 503") || e.startsWith("HTTP 500") ->
+                        h.postDelayed({ step() }, 12000)
                     else -> h.postDelayed({ step() }, 4000)
                 }
             }
